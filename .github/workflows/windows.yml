@@ -3,6 +3,10 @@ on:
   push:
     branches:
       - codex/verify-9477-windows
+    paths:
+      - probe.cpp
+      - extract.py
+      - smoke.py
 
 permissions:
   contents: read
