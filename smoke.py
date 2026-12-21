@@ -21,7 +21,7 @@ def exercise(isql, env, work, version):
             set heading off;
             select 'CHECK|' || rdb$get_context('SYSTEM', 'ENGINE_VERSION')
                 || '|' || cast(mon$server_pid as varchar(20))
-                || '|' || iif(rdb$get_context('SYSTEM', 'NETWORK_PROTOCOL') is null, 'LOCAL', 'REMOTE')
+                || '|' || trim(iif(rdb$get_context('SYSTEM', 'NETWORK_PROTOCOL') is null, 'LOCAL', 'REMOTE'))
                 || '|' || cast((select sum(k) from t9477) as varchar(20)) || '|OK'
             from mon$attachments where mon$attachment_id = current_connection;
             commit;
@@ -64,8 +64,12 @@ commit;
         while time.monotonic() < deadline:
             if holder.poll() is not None:
                 raise RuntimeError(holder.stdout.read())
-            if marker.exists() and "HOLDING" in marker.read_text(errors="replace"):
-                break
+            try:
+                if "HOLDING" in marker.read_text(errors="replace"):
+                    break
+            except (FileNotFoundError, PermissionError):
+                # The writer may still be opening or closing the output file.
+                pass
             time.sleep(0.1)
         else:
             raise TimeoutError("First connection did not reach the barrier")
