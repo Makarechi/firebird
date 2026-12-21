@@ -1,0 +1,95 @@
+name: Firebird 9477 on Windows
+on:
+  push:
+    branches:
+      - codex/verify-9477-windows
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'Makarechi/firebird'
+    name: ${{ matrix.os }} / ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            arch: arm64
+            target: ARM64
+          - os: windows-2025
+            arch: amd64
+            target: AMD64
+    env:
+      FB_PROCESSOR_ARCHITECTURE: ${{ matrix.target }}
+      VS_ARCH: ${{ matrix.arch }}
+      MSBUILDDISABLENODEREUSE: '1'
+      CL_MPCount: '3'
+    steps:
+      - name: Check out verification scripts
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check out the exact PR commit and its parent
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: fb
+          ref: d682bd83948c39c8dac0ef76ff979d0c79191051
+          fetch-depth: 2
+      - name: Confirm revisions, show Windows version and locate build tools
+        id: setup
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,BuildNumber,OSArchitecture
+          python extract.py fb
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -property installationPath
+          if (!$install) { throw 'MSVC not found' }
+          $dev = Join-Path $install 'Common7\Tools\VsDevCmd.bat'
+          if (!(Test-Path $dev)) { throw 'VsDevCmd.bat not found' }
+          "DEV_CMD=$dev" >> $env:GITHUB_ENV
+          $gitRoot = (Get-Item (git --exec-path)).Parent.Parent.Parent
+          $gnu = Join-Path $gitRoot.FullName 'usr\bin'
+          if (!(Test-Path "$gnu\sed.exe")) { throw 'Git tools not found' }
+          "GIT_TOOLS=$gnu" >> $env:GITHUB_ENV
+          "FB_UNZIP=$gnu\unzip.exe" >> $env:GITHUB_ENV
+          $locks = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\locks9477"
+          "FIREBIRD_LOCK=$($locks.FullName)" >> $env:GITHUB_ENV
+      - name: Compare original and patched checks on real mappings, then simulate DOS access denied
+        shell: cmd
+        run: |
+          call "%DEV_CMD%" -arch=%VS_ARCH% || exit /b 1
+          cl /nologo /EHsc /std:c++20 /utf-8 /O2 probe.cpp psapi.lib || exit /b 1
+          probe.exe
+          exit /b %errorlevel%
+      - name: Build Firebird from the unmodified PR checkout
+        id: build
+        if: "!cancelled() && steps.setup.outcome == 'success'"
+        shell: cmd
+        run: |
+          call "%DEV_CMD%" -arch=%VS_ARCH% || exit /b 1
+          set "PATH=%PATH%;%GIT_TOOLS%"
+          cd /d fb
+          for /r %%i in (*.bat) do @unix2dos -q "%%i"
+          cd builds\win32
+          call run_all.bat JUSTBUILD NOCLEAN > "%RUNNER_TEMP%\fb-build.log" 2>&1
+          set "rc=%errorlevel%"
+          powershell -NoProfile -Command "Get-Content $env:RUNNER_TEMP\fb-build.log -Tail 50; Select-String -Path $env:RUNNER_TEMP\fb-build.log -Pattern 'error (C|MSB|LNK)[0-9]+|fatal error|Wrong file for memory mapping' | Select-Object -First 12"
+          exit /b %rc%
+      - name: Run common, engine and isql tests
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        shell: cmd
+        run: |
+          call "%DEV_CMD%" -arch=%VS_ARCH% || exit /b 1
+          set "PATH=%PATH%;%GIT_TOOLS%"
+          cd /d fb\builds\win32
+          call run_tests.bat
+          exit /b %errorlevel%
+      - name: Create and reopen an embedded database and verify two concurrent SuperClassic sessions
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python smoke.py
